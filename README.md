@@ -1,53 +1,54 @@
 # async_traceroute
 
-A from-scratch `traceroute` built for low latency. Uses a **single** raw ICMP
-socket and **fires all 30 hops × 3 probes (90 packets) at once**, then collects
-replies in one receive loop. No threads, no locks, no per-thread sockets.
+A from-scratch `traceroute` built for low latency.
 
-## Why this approach
+`async_traceroute` fires all 30 probes at once (one probe per hop, TTL 1..30),
+collects replies in a single receive loop, retries each failed probe exactly
+once, and reports one RTT per hop. It stops at the hop where the destination
+answers.
 
-The stock `traceroute` walks the path one hop at a time: send TTL=1, wait for
-every reply (or a multi-second timeout), print, then TTL=2. If one router is
-silent, the whole run stalls. Wall time = *sum* of every hop's wait.
+The system `traceroute` fires sequentially; this version fires all probes in
+one burst, so it cuts the wall time.
 
-This version:
-
-1. fires all 90 probes in one burst (`fire_probes`),
-2. collects replies in a single receive loop with a per-probe 200ms timeout,
-3. matches replies to probes by ICMP id/sequence,
-4. records RTT + source IP.
-
-The run stops early as soon as the destination replies and every earlier hop is
-accounted for. Total wall time ≈ max(slowest hop RTT, last unanswered timeout).
-
-A 4-way parallel benchmark against system `traceroute`:
-
-```
-benchmark 1.1.1.1:
-mine (fire-all)    | wall time: 224 ms
-system traceroute  | wall time: 421 ms
-```
-
-## Build & run
+## How to run
 
 ```bash
-make
-sudo ./traceroute google.com        # default hop count 30
-sudo ./traceroute google.com 10     # 10 hops max
+git clone <repo>
+cd async_traceroute
+g++ -O2 -std=c++17 -Wall -Wextra -pthread -o traceroute traceroute.cpp
+sudo ./traceroute <hostname|ip> [hops]
 ```
 
 Raw sockets require root (`CAP_NET_RAW`).
 
-## Output
+## Benchmark
 
-```
-traceroute to 1.1.1.1, 30 hops max, 3 probes/hop
- 1  192.168.0.1    1.1 ms    1.0 ms    0.9 ms
- 2  10.0.0.1       5.2 ms    5.1 ms    5.0 ms
- ...
-10  1.1.1.1       23.4 ms   22.9 ms   23.1 ms
-
-completed in 224 ms
+```bash
+sudo ./bench.sh 1.1.1.1
 ```
 
-Unanswered hops print `* * *`.
+Output:
+
+```
+=== dependency checks ===
+g++: /usr/bin/g++
+system traceroute: /usr/bin/traceroute
+sudo access: yes (raw sockets allowed)
+
+=== compile with g++ ===
+compiled traceroute
+
+=== benchmark: 1.1.1.1 ===
+----------------------------------------
+mine   | wall time: 2017 ms
+system | wall time: 9864 ms
+----------------------------------------
+```
+
+## Limitations
+
+- not as robust as the system traceroute
+- if routers is more than 30, won't capture all
+- it's not efficient; lots of unused icmp packets sent, if routers is less than 30
+
+note: this readme is tailored for linux users
