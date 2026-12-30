@@ -29,24 +29,6 @@ Raw sockets require root (`CAP_NET_RAW`).
 sudo ./bench.sh 1.1.1.1
 ```
 
-Output:
-
-```
-=== dependency checks ===
-g++: /usr/bin/g++
-system traceroute: /usr/bin/traceroute
-sudo access: yes (raw sockets allowed)
-
-=== compile with g++ ===
-compiled traceroute
-
-=== benchmark: 1.1.1.1 ===
-----------------------------------------
-mine   | wall time: 2017 ms
-system | wall time: 9864 ms
-----------------------------------------
-```
-
 ![bench.sh output](bench.sh_run.png)
 
 ## Limitations
