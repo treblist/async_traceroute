@@ -305,6 +305,12 @@ int main(int argc, char* argv[])
             std::cout << "*";
         }
         std::cout << "\n";
+
+        // The destination answered: report that hop and discard the rest.
+        if (p.replied && p.from == dest_ip)
+        {
+            break;
+        }
     }
 
     close(fd);
