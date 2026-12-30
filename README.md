@@ -15,9 +15,11 @@ one burst, so it cuts the wall time.
 ```bash
 git clone <repo>
 cd async_traceroute
-g++ -O2 -std=c++17 -Wall -Wextra -pthread -o traceroute traceroute.cpp
-sudo ./traceroute <hostname|ip> [hops]
+g++ -o traceroute traceroute.cpp
+sudo ./traceroute <hostname|ip>
 ```
+
+![traceroute output](run_traceroute.png)
 
 Raw sockets require root (`CAP_NET_RAW`).
 
@@ -44,6 +46,8 @@ mine   | wall time: 2017 ms
 system | wall time: 9864 ms
 ----------------------------------------
 ```
+
+![bench.sh output](bench.sh_run.png)
 
 ## Limitations
 
