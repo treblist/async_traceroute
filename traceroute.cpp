@@ -1,4 +1,5 @@
 #include <arpa/inet.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -8,8 +9,8 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -18,20 +19,15 @@
 
 using Clock = std::chrono::steady_clock;
 
-static const int MAX_HOPS = 30;
-static const int SAMPLES_PER_HOP = 3;
-static const int TOTAL_PROBES = MAX_HOPS * SAMPLES_PER_HOP;
-static const std::chrono::milliseconds GLOBAL_TIMEOUT(2000);
-static const std::chrono::milliseconds HOP_TIMEOUT(200);
+static const std::chrono::milliseconds GLOBAL_TIMEOUT(1000);
+static const int DEFAULT_MAX_HOPS = 30;
 
 struct ProbeInfo
 {
-    int ttl;
-    int sample;
-    Clock::time_point sent_at;
     bool replied = false;
     double rtt_ms = 0.0;
     std::string from;
+    Clock::time_point sent_at{};
 };
 
 static u_int16_t calculate_checksum(const void* data, size_t length)
@@ -55,12 +51,142 @@ static u_int16_t calculate_checksum(const void* data, size_t length)
     return static_cast<u_int16_t>(~sum);
 }
 
+// Send one ICMP echo probe with the given TTL. seq identifies the probe.
+// The kernel builds the IP header (IP_HDRINCL is not set); only the TTL
+// has to be requested via the IP_TTL socket option.
+static bool send_probe(int fd, const sockaddr_in& dest, int ttl,
+                       u_int16_t ident, int seq, Clock::time_point& sent_at)
+{
+    if (ttl < 1 || ttl > 255)
+    {
+        return false;
+    }
+    int ttl_opt = ttl;
+    if (setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl_opt, sizeof(ttl_opt)) != 0)
+    {
+        return false;
+    }
+
+    char packet[sizeof(icmphdr) + sizeof(Clock::time_point)] = {};
+    icmphdr* icmp = reinterpret_cast<icmphdr*>(packet);
+    icmp->type = ICMP_ECHO;
+    icmp->code = 0;
+    icmp->un.echo.id = htons(ident);
+    icmp->un.echo.sequence = htons(static_cast<u_int16_t>(seq));
+    sent_at = Clock::now();
+    std::memcpy(packet + sizeof(icmphdr), &sent_at, sizeof(sent_at));
+    icmp->checksum = calculate_checksum(packet, sizeof(packet));
+
+    ssize_t n = sendto(fd, packet, sizeof(packet), 0,
+                       reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+    return n == static_cast<ssize_t>(sizeof(packet));
+}
+
+// Record an ICMP echo reply for the probe with the matching sequence number.
+static void process_packet(const char* buf, ssize_t n, const sockaddr_in& from,
+                            u_int16_t ident, std::vector<ProbeInfo>& probes,
+                            int max_hops)
+{
+    if (n < static_cast<ssize_t>(sizeof(iphdr)))
+    {
+        return;
+    }
+    const iphdr* ip = reinterpret_cast<const iphdr*>(buf);
+    if (ip->version != 4)
+    {
+        return;
+    }
+    size_t ip_len = ip->ihl * 4;
+    if (ip_len < sizeof(iphdr) || static_cast<size_t>(n) < ip_len + sizeof(icmphdr))
+    {
+        return;
+    }
+    const icmphdr* icmp =
+        reinterpret_cast<const icmphdr*>(reinterpret_cast<const u_int8_t*>(buf) + ip_len);
+
+    if (icmp->type != ICMP_ECHOREPLY)
+    {
+        return;
+    }
+    if (ntohs(icmp->un.echo.id) != ident)
+    {
+        return;
+    }
+    int seq = ntohs(icmp->un.echo.sequence);
+    if (seq < 1 || seq > max_hops)
+    {
+        return;
+    }
+
+    ProbeInfo& p = probes[seq];
+    if (p.replied)
+    {
+        return;
+    }
+    p.replied = true;
+    p.rtt_ms =
+        std::chrono::duration<double, std::milli>(Clock::now() - p.sent_at).count();
+
+    char from_ip[INET_ADDRSTRLEN];
+    inet_ntop(AF_INET, &from.sin_addr, from_ip, sizeof(from_ip));
+    p.from = from_ip;
+}
+
+static bool all_replied(const std::vector<ProbeInfo>& probes, int max_hops)
+{
+    for (int i = 1; i <= max_hops; ++i)
+    {
+        if (!probes[i].replied)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Collect replies until every probe has replied or the deadline passes.
+static void collect(int fd, std::vector<ProbeInfo>& probes, int max_hops,
+                    u_int16_t ident, Clock::time_point deadline)
+{
+    while (!all_replied(probes, max_hops) && Clock::now() < deadline)
+    {
+        struct pollfd pfd = {fd, POLLIN, 0};
+        int pr = poll(&pfd, 1, 10);
+        if (pr <= 0)
+        {
+            continue;
+        }
+
+        char buf[2048];
+        sockaddr_in from;
+        socklen_t fromlen = sizeof(from);
+        ssize_t n = recvfrom(fd, buf, sizeof(buf), 0,
+                             reinterpret_cast<sockaddr*>(&from), &fromlen);
+        if (n <= 0)
+        {
+            continue;
+        }
+        process_packet(buf, n, from, ident, probes, max_hops);
+    }
+}
+
 int main(int argc, char* argv[])
 {
     if (argc < 2)
     {
-        std::cerr << "usage: " << argv[0] << " <hostname|ip>\n";
+        std::cerr << "usage: " << argv[0] << " <hostname|ip> [hops]\n";
         return 1;
+    }
+
+    int max_hops = DEFAULT_MAX_HOPS;
+    if (argc >= 3)
+    {
+        max_hops = std::atoi(argv[2]);
+        if (max_hops < 1 || max_hops > 255)
+        {
+            std::cerr << "invalid hop count: " << argv[2] << "\n";
+            return 1;
+        }
     }
 
     addrinfo hints{};
@@ -93,199 +219,55 @@ int main(int argc, char* argv[])
 
     const u_int16_t ident = static_cast<u_int16_t>(getpid() & 0xffff);
 
-    // probe table: seq -> ProbeInfo (seq starts at 1)
-    std::vector<ProbeInfo> probes(TOTAL_PROBES + 1);
+    std::vector<ProbeInfo> probes(max_hops + 1);
 
     std::cout << "traceroute to " << argv[1] << " (" << dest_ip
-              << "), " << MAX_HOPS << " hops max, "
-              << SAMPLES_PER_HOP << " probes/hop, async fire-all\n";
+              << "), " << max_hops << " hops max, async fire-all\n";
+    std::cout << "fired " << max_hops << " probes, collecting...\n";
     std::cout << std::flush;
 
-    for (int ttl = 1; ttl <= MAX_HOPS; ++ttl)
+    // Fire all probes at once: hop i gets TTL i, sequence i.
+    for (int ttl = 1; ttl <= max_hops; ++ttl)
     {
-        for (int s = 0; s < SAMPLES_PER_HOP; ++s)
+        Clock::time_point sent;
+        if (send_probe(fd, dest, ttl, ident, ttl, sent))
         {
-            int seq = (ttl - 1) * SAMPLES_PER_HOP + s + 1;
-            probes[seq] = {ttl, s, {}, false, 0.0, ""};
-
-            setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(ttl));
-
-            char packet[sizeof(icmphdr) + sizeof(Clock::time_point)] = {};
-            icmphdr* icmp = reinterpret_cast<icmphdr*>(packet);
-            icmp->type = ICMP_ECHO;
-            icmp->code = 0;
-            icmp->un.echo.id = htons(ident);
-            icmp->un.echo.sequence = htons(static_cast<u_int16_t>(seq));
-            Clock::time_point sent = Clock::now();
-            probes[seq].sent_at = sent;
-            std::memcpy(packet + sizeof(icmphdr), &sent, sizeof(sent));
-            icmp->checksum = calculate_checksum(packet, sizeof(packet));
-            sendto(fd, packet, sizeof(packet), 0,
-                   reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+            probes[ttl].sent_at = sent;
         }
     }
 
-    std::cout << "fired " << TOTAL_PROBES << " probes, collecting...\n";
-    std::cout << std::flush;
+    // Collect replies for the first round.
+    collect(fd, probes, max_hops, ident, Clock::now() + GLOBAL_TIMEOUT);
 
-    int replies = 0;
-    int dest_ttl = -1;
-    auto start = Clock::now();
-
-    while (Clock::now() - start < GLOBAL_TIMEOUT)
+    // Retry each probe that got no reply, exactly once.
+    for (int ttl = 1; ttl <= max_hops; ++ttl)
     {
-        if (dest_ttl >= 0)
+        if (!probes[ttl].replied)
         {
-            bool resolved = true;
-            auto now = Clock::now();
-
-            for (int seq = 1; seq <= dest_ttl * SAMPLES_PER_HOP; ++seq)
+            Clock::time_point sent;
+            if (send_probe(fd, dest, ttl, ident, ttl, sent))
             {
-                if (!probes[seq].replied && (now - probes[seq].sent_at < HOP_TIMEOUT))
-                {
-                    resolved = false;
-                    break;
-                }
-            }
-
-            if (resolved)
-            {
-                break;
+                probes[ttl].sent_at = sent;
             }
         }
+    }
 
-        struct pollfd pfd = {fd, POLLIN, 0};
-        int pr = poll(&pfd, 1, 10);
-        if (pr <= 0)
-        {
-            continue;
-        }
+    // Collect replies for the retried probes.
+    collect(fd, probes, max_hops, ident, Clock::now() + GLOBAL_TIMEOUT);
 
-        char buf[2048];
-        sockaddr_in from;
-        socklen_t fromlen = sizeof(from);
-        ssize_t n = recvfrom(fd, buf, sizeof(buf), 0,
-                             reinterpret_cast<sockaddr*>(&from), &fromlen);
-        if (n <= 0)
+    // Report, arranged by hop (ttl).
+    for (int ttl = 1; ttl <= max_hops; ++ttl)
+    {
+        std::cout << std::setw(2) << ttl << "  ";
+        const ProbeInfo& p = probes[ttl];
+        if (p.replied)
         {
-            // std::cout << "recvfrom failed\n";
-            continue;
-        }
-
-        if (static_cast<size_t>(n) < sizeof(iphdr))
-        {
-            // std::cout << "short packet\n";
-            continue;
-        }
-        const iphdr* ip = reinterpret_cast<const iphdr*>(buf);
-        size_t ip_len = ip->ihl * 4;
-        if (ip_len < sizeof(iphdr) || static_cast<size_t>(n) < ip_len + sizeof(icmphdr))
-        {
-            // std::cout << "bad ip len\n";
-            continue;
-        }
-
-        const icmphdr* icmp =
-            reinterpret_cast<const icmphdr*>(reinterpret_cast<const u_int8_t*>(buf) + ip_len);
-
-        u_int16_t rseq = 0;
-        if (icmp->type == ICMP_TIME_EXCEEDED)
-        {
-            const u_int8_t* inner =
-                reinterpret_cast<const u_int8_t*>(buf) + ip_len + sizeof(icmphdr);
-            if (static_cast<size_t>(n) <
-                ip_len + sizeof(icmphdr) + sizeof(iphdr) + sizeof(icmphdr))
-            {
-                // std::cout << "bad TIME_EXCEEDED len\n";
-                continue;
-            }
-            const iphdr* orig_ip = reinterpret_cast<const iphdr*>(inner);
-            if (orig_ip->protocol != IPPROTO_ICMP)
-            {
-                // std::cout << "not icmp\n";
-                continue;
-            }
-            size_t orig_ip_len = orig_ip->ihl * 4;
-            if (orig_ip_len < sizeof(iphdr))
-            {
-                // std::cout << "bad orig ip len\n";
-                continue;
-            }
-            const icmphdr* orig_icmp =
-                reinterpret_cast<const icmphdr*>(inner + orig_ip_len);
-            if (ntohs(orig_icmp->un.echo.id) != ident)
-            {
-                continue;
-            }
-            rseq = ntohs(orig_icmp->un.echo.sequence);
-        }
-        else if (icmp->type == ICMP_ECHOREPLY)
-        {
-            if (ntohs(icmp->un.echo.id) != ident)
-            {
-                continue;
-            }
-            rseq = ntohs(icmp->un.echo.sequence);
+            std::cout << p.from << "  " << std::fixed << std::setprecision(3)
+                      << p.rtt_ms << "ms";
         }
         else
         {
-            continue;
-        }
-
-        if (rseq < 1 || rseq > TOTAL_PROBES)
-        {
-            continue;
-        }
-
-        auto& p = probes[rseq];
-        if (p.replied)
-        {
-            continue;
-        }
-
-        char from_ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &from.sin_addr, from_ip, sizeof(from_ip));
-
-        p.replied = true;
-        p.rtt_ms =
-            std::chrono::duration<double, std::milli>(Clock::now() - p.sent_at).count();
-        p.from = from_ip;
-        ++replies;
-
-        if (icmp->type == ICMP_ECHOREPLY && std::string(from_ip) == dest_ip)
-        {
-            if (dest_ttl < 0 || p.ttl < dest_ttl)
-            {
-                dest_ttl = p.ttl;
-            }
-        }
-    }
-
-    int max_ttl = dest_ttl >= 0 ? dest_ttl : MAX_HOPS;
-    for (int ttl = 1; ttl <= max_ttl; ++ttl)
-    {
-        std::cout << std::setw(2) << ttl << "  ";
-        bool any = false;
-        std::string addr = "?";
-        for (int s = 0; s < SAMPLES_PER_HOP; ++s)
-        {
-            int seq = (ttl - 1) * SAMPLES_PER_HOP + s + 1;
-            const auto& p = probes[seq];
-            if (p.replied)
-            {
-                any = true;
-                addr = p.from;
-                std::cout << std::setw(6) << std::fixed << std::setprecision(1)
-                          << p.rtt_ms << " ms  ";
-            }
-            else
-            {
-                std::cout << std::setw(9) << "*";
-            }
-        }
-        if (any)
-        {
-            std::cout << "  " << addr;
+            std::cout << "*";
         }
         std::cout << "\n";
     }
