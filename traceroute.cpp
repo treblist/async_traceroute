@@ -51,7 +51,7 @@ static u_int16_t calculate_checksum(const void* data, size_t length)
     return static_cast<u_int16_t>(~sum);
 }
 
-// Send one ICMP echo probe with the given TTL. seq identifies the probe.
+// Send one ICMP probe with the given TTL. seq identifies the probe.
 // The kernel builds the IP header (IP_HDRINCL is not set); only the TTL
 // has to be requested via the IP_TTL socket option.
 static bool send_probe(int fd, const sockaddr_in& dest, int ttl,
@@ -82,7 +82,9 @@ static bool send_probe(int fd, const sockaddr_in& dest, int ttl,
     return n == static_cast<ssize_t>(sizeof(packet));
 }
 
-// Record an ICMP echo reply for the probe with the matching sequence number.
+// Record a reply for the probe with the matching sequence number.
+// A time exceeded identifies its probe via the sequence number of the
+// echo request embedded in the message.
 static void process_packet(const char* buf, ssize_t n, const sockaddr_in& from,
                             u_int16_t ident, std::vector<ProbeInfo>& probes,
                             int max_hops)
@@ -104,15 +106,48 @@ static void process_packet(const char* buf, ssize_t n, const sockaddr_in& from,
     const icmphdr* icmp =
         reinterpret_cast<const icmphdr*>(reinterpret_cast<const u_int8_t*>(buf) + ip_len);
 
-    if (icmp->type != ICMP_ECHOREPLY)
+    int seq = -1;
+    if (icmp->type == ICMP_ECHOREPLY)
+    {
+        if (ntohs(icmp->un.echo.id) != ident)
+        {
+            return;
+        }
+        seq = ntohs(icmp->un.echo.sequence);
+    }
+    else if (icmp->type == ICMP_TIME_EXCEEDED)
+    {
+        // The message wraps the original IP header + ICMP echo request.
+        const u_int8_t* inner = reinterpret_cast<const u_int8_t*>(buf) + ip_len + sizeof(icmphdr);
+        if (static_cast<size_t>(n) <
+            ip_len + sizeof(icmphdr) + sizeof(iphdr) + sizeof(icmphdr))
+        {
+            return;
+        }
+        const iphdr* orig_ip = reinterpret_cast<const iphdr*>(inner);
+        if (orig_ip->protocol != IPPROTO_ICMP)
+        {
+            return;
+        }
+        size_t orig_ip_len = orig_ip->ihl * 4;
+        if (orig_ip_len < sizeof(iphdr) ||
+            static_cast<size_t>(n) < ip_len + sizeof(icmphdr) + orig_ip_len + sizeof(icmphdr))
+        {
+            return;
+        }
+        const icmphdr* orig_icmp =
+            reinterpret_cast<const icmphdr*>(reinterpret_cast<const u_int8_t*>(inner) + orig_ip_len);
+        if (ntohs(orig_icmp->un.echo.id) != ident)
+        {
+            return;
+        }
+        seq = ntohs(orig_icmp->un.echo.sequence);
+    }
+    else
     {
         return;
     }
-    if (ntohs(icmp->un.echo.id) != ident)
-    {
-        return;
-    }
-    int seq = ntohs(icmp->un.echo.sequence);
+
     if (seq < 1 || seq > max_hops)
     {
         return;
